@@ -36,8 +36,9 @@ public class NokAccessibilityService extends AccessibilityService {
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
-        int type = event.getEventType();
-        if (type != AccessibilityEvent.TYPE_VIEW_CLICKED && type != AccessibilityEvent.TYPE_VIEW_SELECTED) {
+
+        // 사용자가 직접 터치한 클릭 이벤트만 감지 (체크 해제 시 발생하는 SELECTED 이벤트 무시)
+        if (event.getEventType() != AccessibilityEvent.TYPE_VIEW_CLICKED) {
             return;
         }
 
@@ -89,7 +90,7 @@ public class NokAccessibilityService extends AccessibilityService {
 
         int maxRowHeightPx = Math.round(110 * density);
 
-        // 1. 클릭된 요소 자체에 텍스트가 있으면 그 텍스트만으로 판별 (OK면 즉시 종료)
+        // 1. 클릭된 요소 자체에 텍스트가 있으면 그 텍스트만으로 판별
         String selfText = getNodeText(source);
         if (!selfText.isEmpty()) {
             return selfText;
@@ -100,7 +101,7 @@ public class NokAccessibilityService extends AccessibilityService {
             return null;
         }
 
-        // 3. 라디오 버튼 클릭 시: 화면상 Y좌표가 '가장 가까운' 텍스트 1개만 찾아 반환
+        // 3. 라디오 버튼 클릭 시: 화면상 Y좌표가 가장 가까운 텍스트 1개만 찾아 반환
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root != null) {
             try {
