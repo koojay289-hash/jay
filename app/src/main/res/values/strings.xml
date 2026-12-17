@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NOK 진동 알림</string>
+    <string name="accessibility_service_description">체크리스트에서 실수로 NOK 항목(또는 옆 라디오 버튼)을 누르면 즉시 진동과 경고 메시지로 알려줍니다.</string>
+</resources>
