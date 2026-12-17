@@ -28,6 +28,11 @@ public class NokAccessibilityService extends AccessibilityService {
     private long lastAlertTime = 0L;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
+    private static class ClosestText {
+        String text = null;
+        int minDy = Integer.MAX_VALUE;
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
@@ -52,15 +57,15 @@ public class NokAccessibilityService extends AccessibilityService {
         if (source == null) return;
 
         try {
-            String detectedText = extractClickedRowText(source);
-            if (detectedText != null && isSingleNokOption(detectedText)) {
+            String rowText = extractExactRowText(source);
+            if (rowText != null && isSingleNokOption(rowText)) {
                 long now = System.currentTimeMillis();
                 if (now - lastAlertTime > 800) {
                     lastAlertTime = now;
-                    triggerAlert(prefs, pkg, detectedText);
+                    triggerAlert(prefs, pkg, rowText);
                 }
             } else {
-                saveDebugLog(prefs, source);
+                saveDebugLog(prefs, source, rowText);
             }
         } catch (Exception ignored) {
         } finally {
@@ -71,7 +76,7 @@ public class NokAccessibilityService extends AccessibilityService {
         }
     }
 
-    private String extractClickedRowText(AccessibilityNodeInfo source) {
+    private String extractExactRowText(AccessibilityNodeInfo source) {
         Rect srcRect = new Rect();
         source.getBoundsInScreen(srcRect);
         if (srcRect.isEmpty()) return null;
@@ -82,48 +87,27 @@ public class NokAccessibilityService extends AccessibilityService {
                 || cls.toLowerCase(Locale.ROOT).contains("radio")
                 || cls.toLowerCase(Locale.ROOT).contains("check");
 
-        int maxRowHeightPx = Math.round((isRadioOrCheck ? 160 : 120) * density);
+        int maxRowHeightPx = Math.round(110 * density);
 
-        // 1. 클릭된 요소 자체의 텍스트 확인
+        // 1. 클릭된 요소 자체에 텍스트가 있으면 그 텍스트만으로 판별 (OK면 즉시 종료)
         String selfText = getNodeText(source);
-        if (!selfText.isEmpty() && isSingleNokOption(selfText)) {
+        if (!selfText.isEmpty()) {
             return selfText;
         }
 
-        // 2. 세로가 너무 큰 카드/배경 클릭은 무시 (라디오 버튼 자체는 예외)
+        // 2. 라디오 버튼이 아닌데 세로가 큰 빈 영역(카드 등)이면 무시
         if (!isRadioOrCheck && srcRect.height() > maxRowHeightPx) {
             return null;
         }
 
-        // 3. 바로 위 부모(1단계)가 한 줄 크기면 그 안의 텍스트 확인
-        AccessibilityNodeInfo parent = source.getParent();
-        if (parent != null) {
-            try {
-                Rect pRect = new Rect();
-                parent.getBoundsInScreen(pRect);
-                if (!pRect.isEmpty() && pRect.height() <= maxRowHeightPx) {
-                    String pText = collectChildText(parent, 0, 2);
-                    if (isSingleNokOption(pText)) {
-                        return pText;
-                    }
-                }
-            } finally {
-                try {
-                    parent.recycle();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-
-        // 4. 화면상 같은 줄(±45dp)에 있는 NOK 텍스트 탐색
+        // 3. 라디오 버튼 클릭 시: 화면상 Y좌표가 '가장 가까운' 텍스트 1개만 찾아 반환
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root != null) {
             try {
-                int yTolerancePx = Math.round(45 * density);
-                String sameRowText = findSameRowNokText(root, srcRect, yTolerancePx, maxRowHeightPx, 0);
-                if (sameRowText != null) {
-                    return sameRowText;
-                }
+                int yTolerancePx = Math.round(40 * density);
+                ClosestText best = new ClosestText();
+                findClosestRowText(root, srcRect, yTolerancePx, maxRowHeightPx, 0, best);
+                return best.text;
             } finally {
                 try {
                     root.recycle();
@@ -135,18 +119,18 @@ public class NokAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    private String findSameRowNokText(AccessibilityNodeInfo node, Rect srcRect, int yTolPx, int maxRowHeightPx, int depth) {
-        if (node == null || depth > 22) return null;
+    private void findClosestRowText(AccessibilityNodeInfo node, Rect srcRect, int yTolPx, int maxRowHeightPx, int depth, ClosestText best) {
+        if (node == null || depth > 22) return;
 
         String txt = getNodeText(node);
-        if (!txt.isEmpty() && isSingleNokOption(txt)) {
+        if (!txt.isEmpty() && txt.length() <= 120) {
             Rect r = new Rect();
             node.getBoundsInScreen(r);
             if (!r.isEmpty() && r.height() <= maxRowHeightPx) {
-                int srcCy = srcRect.centerY();
-                int nodeCy = r.centerY();
-                if (Math.abs(nodeCy - srcCy) <= yTolPx) {
-                    return txt;
+                int dy = Math.abs(r.centerY() - srcRect.centerY());
+                if (dy <= yTolPx && dy < best.minDy) {
+                    best.minDy = dy;
+                    best.text = txt;
                 }
             }
         }
@@ -156,8 +140,7 @@ public class NokAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
                 try {
-                    String found = findSameRowNokText(child, srcRect, yTolPx, maxRowHeightPx, depth + 1);
-                    if (found != null) return found;
+                    findClosestRowText(child, srcRect, yTolPx, maxRowHeightPx, depth + 1, best);
                 } finally {
                     try {
                         child.recycle();
@@ -166,34 +149,6 @@ public class NokAccessibilityService extends AccessibilityService {
                 }
             }
         }
-        return null;
-    }
-
-    private String collectChildText(AccessibilityNodeInfo node, int depth, int maxDepth) {
-        if (node == null || depth > maxDepth) return "";
-        StringBuilder sb = new StringBuilder();
-        String self = getNodeText(node);
-        if (!self.isEmpty()) {
-            sb.append(self).append(" ");
-        }
-        int count = node.getChildCount();
-        for (int i = 0; i < count; i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) {
-                try {
-                    String sub = collectChildText(child, depth + 1, maxDepth);
-                    if (!sub.isEmpty()) {
-                        sb.append(sub).append(" ");
-                    }
-                } finally {
-                    try {
-                        child.recycle();
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }
-        return sb.toString().trim();
     }
 
     private String getNodeText(AccessibilityNodeInfo node) {
@@ -215,18 +170,11 @@ public class NokAccessibilityService extends AccessibilityService {
         return true;
     }
 
-    private void saveDebugLog(SharedPreferences prefs, AccessibilityNodeInfo source) {
-        Rect r = new Rect();
-        source.getBoundsInScreen(r);
-        float density = getResources().getDisplayMetrics().density;
-        int hDp = Math.round(r.height() / density);
-        String cls = source.getClassName() != null ? source.getClassName().toString() : "unknown";
-        int dot = cls.lastIndexOf('.');
-        if (dot >= 0) cls = cls.substring(dot + 1);
-        String txt = getNodeText(source);
-        if (txt.length() > 30) txt = txt.substring(0, 30) + "...";
+    private void saveDebugLog(SharedPreferences prefs, AccessibilityNodeInfo source, String matchedRow) {
         String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
-        String msg = "[" + time + "] 일반클릭(" + cls + ", 높이" + hDp + "dp)\n→ " + (txt.isEmpty() ? "(텍스트없음)" : txt);
+        String info = (matchedRow == null || matchedRow.isEmpty()) ? "(텍스트없음)" : matchedRow;
+        if (info.length() > 35) info = info.substring(0, 35) + "...";
+        String msg = "[" + time + "] 통과(NOK 아님)\n→ " + info;
         prefs.edit().putString(KEY_LAST_LOG, msg).apply();
     }
 
