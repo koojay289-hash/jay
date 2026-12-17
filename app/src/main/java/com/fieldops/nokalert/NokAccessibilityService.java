@@ -37,7 +37,7 @@ public class NokAccessibilityService extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
 
-        // 사용자가 직접 터치한 클릭 이벤트만 감지 (체크 해제 시 발생하는 SELECTED 이벤트 무시)
+        // 클릭 이벤트만 처리
         if (event.getEventType() != AccessibilityEvent.TYPE_VIEW_CLICKED) {
             return;
         }
@@ -58,6 +58,13 @@ public class NokAccessibilityService extends AccessibilityService {
         if (source == null) return;
 
         try {
+            // 최신 체크 상태를 다시 읽고, 해제된 버튼에서 온 이벤트는 무시
+            source.refresh();
+            if (source.isCheckable() && !source.isChecked()) {
+                saveDebugLog(prefs, source, "(체크 안 된 버튼 이벤트 무시)");
+                return;
+            }
+
             String rowText = extractExactRowText(source);
             if (rowText != null && isSingleNokOption(rowText)) {
                 long now = System.currentTimeMillis();
@@ -175,7 +182,9 @@ public class NokAccessibilityService extends AccessibilityService {
         String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
         String info = (matchedRow == null || matchedRow.isEmpty()) ? "(텍스트없음)" : matchedRow;
         if (info.length() > 35) info = info.substring(0, 35) + "...";
-        String msg = "[" + time + "] 통과(NOK 아님)\n→ " + info;
+        String msg = "[" + time + "] 통과(NOK 아님)\n→ " + info
+                + "\n체크형=" + source.isCheckable() + ", 체크됨=" + source.isChecked()
+                + "\n" + source.getClassName();
         prefs.edit().putString(KEY_LAST_LOG, msg).apply();
     }
 
