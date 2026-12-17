@@ -53,7 +53,7 @@ public class NokAccessibilityService extends AccessibilityService {
 
         try {
             String detectedText = extractClickedRowText(source);
-            if (detectedText != null && containsNok(detectedText)) {
+            if (detectedText != null && isSingleNokOption(detectedText)) {
                 long now = System.currentTimeMillis();
                 if (now - lastAlertTime > 800) {
                     lastAlertTime = now;
@@ -70,53 +70,36 @@ public class NokAccessibilityService extends AccessibilityService {
     }
 
     private String extractClickedRowText(AccessibilityNodeInfo source) {
-        // 1. 클릭된 요소 자체의 텍스트/설명 확인
+        Rect srcRect = new Rect();
+        source.getBoundsInScreen(srcRect);
+        if (srcRect.isEmpty()) return null;
+
+        float density = getResources().getDisplayMetrics().density;
+        int maxRowHeightPx = Math.round(95 * density);
+
+        // 1. 질문 카드나 빈 화면처럼 세로가 큰 영역을 누른 경우 즉시 무시
+        if (srcRect.height() > maxRowHeightPx) {
+            return null;
+        }
+
+        // 2. 클릭된 요소 자체의 텍스트 확인 (글자를 직접 눌렀을 때)
         String selfText = getNodeText(source);
         if (!selfText.isEmpty()) {
             return selfText;
         }
 
-        // 2. 클릭된 요소 내부(자식)에 텍스트가 있는지 확인 (행 전체를 눌렀을 때)
-        String childText = collectChildText(source, 0, 2);
-        if (!childText.isEmpty()) {
-            return childText;
-        }
-
-        // 3. 라디오 버튼만 눌렀을 때: 화면상 같은 높이(Y축)에 있는 왼쪽 텍스트 탐색
-        Rect srcRect = new Rect();
-        source.getBoundsInScreen(srcRect);
-        if (!srcRect.isEmpty()) {
-            AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root != null) {
-                try {
-                    String sameRowText = findSameRowNokText(root, srcRect, 0);
-                    if (sameRowText != null) {
-                        return sameRowText;
-                    }
-                } finally {
-                    try {
-                        root.recycle();
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }
-
-        // 4. 보조: 바로 위 부모(1단계)가 단일 행 크기일 때만 텍스트 확인
-        AccessibilityNodeInfo parent = source.getParent();
-        if (parent != null) {
+        // 3. 라디오 버튼만 눌렀을 때: 화면상 정확히 같은 줄(±22dp)의 텍스트만 탐색
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root != null) {
             try {
-                Rect pRect = new Rect();
-                parent.getBoundsInScreen(pRect);
-                if (pRect.height() > 0 && pRect.height() < 260) {
-                    String pText = collectChildText(parent, 0, 2);
-                    if (!pText.isEmpty()) {
-                        return pText;
-                    }
+                int yTolerancePx = Math.round(22 * density);
+                String sameRowText = findSameRowNokText(root, srcRect, yTolerancePx, maxRowHeightPx, 0);
+                if (sameRowText != null) {
+                    return sameRowText;
                 }
             } finally {
                 try {
-                    parent.recycle();
+                    root.recycle();
                 } catch (Exception ignored) {
                 }
             }
@@ -125,18 +108,17 @@ public class NokAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    private String findSameRowNokText(AccessibilityNodeInfo node, Rect srcRect, int depth) {
-        if (node == null || depth > 18) return null;
+    private String findSameRowNokText(AccessibilityNodeInfo node, Rect srcRect, int yTolPx, int maxRowHeightPx, int depth) {
+        if (node == null || depth > 20) return null;
 
         String txt = getNodeText(node);
-        if (!txt.isEmpty() && containsNok(txt)) {
+        if (!txt.isEmpty() && isSingleNokOption(txt)) {
             Rect r = new Rect();
             node.getBoundsInScreen(r);
-            if (!r.isEmpty() && r.height() < 260) {
+            if (!r.isEmpty() && r.height() <= maxRowHeightPx) {
                 int srcCy = srcRect.centerY();
                 int nodeCy = r.centerY();
-                int tolerance = Math.max(srcRect.height() / 2 + 20, 45);
-                if (Math.abs(nodeCy - srcCy) <= tolerance) {
+                if (Math.abs(nodeCy - srcCy) <= yTolPx) {
                     return txt;
                 }
             }
@@ -147,7 +129,7 @@ public class NokAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
                 try {
-                    String found = findSameRowNokText(child, srcRect, depth + 1);
+                    String found = findSameRowNokText(child, srcRect, yTolPx, maxRowHeightPx, depth + 1);
                     if (found != null) return found;
                 } finally {
                     try {
@@ -160,33 +142,6 @@ public class NokAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    private String collectChildText(AccessibilityNodeInfo node, int depth, int maxDepth) {
-        if (node == null || depth > maxDepth) return "";
-        StringBuilder sb = new StringBuilder();
-        String self = getNodeText(node);
-        if (!self.isEmpty()) {
-            sb.append(self).append(" ");
-        }
-        int count = node.getChildCount();
-        for (int i = 0; i < count; i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) {
-                try {
-                    String sub = collectChildText(child, depth + 1, maxDepth);
-                    if (!sub.isEmpty()) {
-                        sb.append(sub).append(" ");
-                    }
-                } finally {
-                    try {
-                        child.recycle();
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }
-        return sb.toString().trim();
-    }
-
     private String getNodeText(AccessibilityNodeInfo node) {
         if (node == null) return "";
         String t = node.getText() != null ? node.getText().toString().trim() : "";
@@ -197,9 +152,14 @@ public class NokAccessibilityService extends AccessibilityService {
         return !t.isEmpty() ? t : d;
     }
 
-    private boolean containsNok(String text) {
+    private boolean isSingleNokOption(String text) {
         if (text == null) return false;
-        return text.toUpperCase(Locale.ROOT).contains("NOK");
+        String upper = text.toUpperCase(Locale.ROOT);
+        if (!upper.contains("NOK")) return false;
+        // 여러 보기(OK + NOK 등)가 한꺼번에 묶인 긴 텍스트는 제외
+        if (text.length() > 90) return false;
+        if (upper.contains("1) OK") || upper.contains("1)OK")) return false;
+        return true;
     }
 
     private void triggerAlert(SharedPreferences prefs, String pkg, String matchedText) {
