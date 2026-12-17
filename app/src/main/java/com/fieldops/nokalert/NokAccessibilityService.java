@@ -59,6 +59,8 @@ public class NokAccessibilityService extends AccessibilityService {
                     lastAlertTime = now;
                     triggerAlert(prefs, pkg, detectedText);
                 }
+            } else {
+                saveDebugLog(prefs, source);
             }
         } catch (Exception ignored) {
         } finally {
@@ -75,24 +77,49 @@ public class NokAccessibilityService extends AccessibilityService {
         if (srcRect.isEmpty()) return null;
 
         float density = getResources().getDisplayMetrics().density;
-        int maxRowHeightPx = Math.round(95 * density);
+        String cls = source.getClassName() != null ? source.getClassName().toString() : "";
+        boolean isRadioOrCheck = source.isCheckable()
+                || cls.toLowerCase(Locale.ROOT).contains("radio")
+                || cls.toLowerCase(Locale.ROOT).contains("check");
 
-        // 1. 질문 카드나 빈 화면처럼 세로가 큰 영역을 누른 경우 즉시 무시
-        if (srcRect.height() > maxRowHeightPx) {
-            return null;
-        }
+        int maxRowHeightPx = Math.round((isRadioOrCheck ? 160 : 120) * density);
 
-        // 2. 클릭된 요소 자체의 텍스트 확인 (글자를 직접 눌렀을 때)
+        // 1. 클릭된 요소 자체의 텍스트 확인
         String selfText = getNodeText(source);
-        if (!selfText.isEmpty()) {
+        if (!selfText.isEmpty() && isSingleNokOption(selfText)) {
             return selfText;
         }
 
-        // 3. 라디오 버튼만 눌렀을 때: 화면상 정확히 같은 줄(±22dp)의 텍스트만 탐색
+        // 2. 세로가 너무 큰 카드/배경 클릭은 무시 (라디오 버튼 자체는 예외)
+        if (!isRadioOrCheck && srcRect.height() > maxRowHeightPx) {
+            return null;
+        }
+
+        // 3. 바로 위 부모(1단계)가 한 줄 크기면 그 안의 텍스트 확인
+        AccessibilityNodeInfo parent = source.getParent();
+        if (parent != null) {
+            try {
+                Rect pRect = new Rect();
+                parent.getBoundsInScreen(pRect);
+                if (!pRect.isEmpty() && pRect.height() <= maxRowHeightPx) {
+                    String pText = collectChildText(parent, 0, 2);
+                    if (isSingleNokOption(pText)) {
+                        return pText;
+                    }
+                }
+            } finally {
+                try {
+                    parent.recycle();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // 4. 화면상 같은 줄(±45dp)에 있는 NOK 텍스트 탐색
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root != null) {
             try {
-                int yTolerancePx = Math.round(22 * density);
+                int yTolerancePx = Math.round(45 * density);
                 String sameRowText = findSameRowNokText(root, srcRect, yTolerancePx, maxRowHeightPx, 0);
                 if (sameRowText != null) {
                     return sameRowText;
@@ -109,7 +136,7 @@ public class NokAccessibilityService extends AccessibilityService {
     }
 
     private String findSameRowNokText(AccessibilityNodeInfo node, Rect srcRect, int yTolPx, int maxRowHeightPx, int depth) {
-        if (node == null || depth > 20) return null;
+        if (node == null || depth > 22) return null;
 
         String txt = getNodeText(node);
         if (!txt.isEmpty() && isSingleNokOption(txt)) {
@@ -142,6 +169,33 @@ public class NokAccessibilityService extends AccessibilityService {
         return null;
     }
 
+    private String collectChildText(AccessibilityNodeInfo node, int depth, int maxDepth) {
+        if (node == null || depth > maxDepth) return "";
+        StringBuilder sb = new StringBuilder();
+        String self = getNodeText(node);
+        if (!self.isEmpty()) {
+            sb.append(self).append(" ");
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                try {
+                    String sub = collectChildText(child, depth + 1, maxDepth);
+                    if (!sub.isEmpty()) {
+                        sb.append(sub).append(" ");
+                    }
+                } finally {
+                    try {
+                        child.recycle();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
     private String getNodeText(AccessibilityNodeInfo node) {
         if (node == null) return "";
         String t = node.getText() != null ? node.getText().toString().trim() : "";
@@ -156,10 +210,24 @@ public class NokAccessibilityService extends AccessibilityService {
         if (text == null) return false;
         String upper = text.toUpperCase(Locale.ROOT);
         if (!upper.contains("NOK")) return false;
-        // 여러 보기(OK + NOK 등)가 한꺼번에 묶인 긴 텍스트는 제외
-        if (text.length() > 90) return false;
+        if (text.length() > 120) return false;
         if (upper.contains("1) OK") || upper.contains("1)OK")) return false;
         return true;
+    }
+
+    private void saveDebugLog(SharedPreferences prefs, AccessibilityNodeInfo source) {
+        Rect r = new Rect();
+        source.getBoundsInScreen(r);
+        float density = getResources().getDisplayMetrics().density;
+        int hDp = Math.round(r.height() / density);
+        String cls = source.getClassName() != null ? source.getClassName().toString() : "unknown";
+        int dot = cls.lastIndexOf('.');
+        if (dot >= 0) cls = cls.substring(dot + 1);
+        String txt = getNodeText(source);
+        if (txt.length() > 30) txt = txt.substring(0, 30) + "...";
+        String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
+        String msg = "[" + time + "] 일반클릭(" + cls + ", 높이" + hDp + "dp)\n→ " + (txt.isEmpty() ? "(텍스트없음)" : txt);
+        prefs.edit().putString(KEY_LAST_LOG, msg).apply();
     }
 
     private void triggerAlert(SharedPreferences prefs, String pkg, String matchedText) {
@@ -167,7 +235,7 @@ public class NokAccessibilityService extends AccessibilityService {
 
         String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
         String shortTxt = matchedText.length() > 35 ? matchedText.substring(0, 35) + "..." : matchedText;
-        String logLine = "[" + time + "] " + pkg + "\n→ " + shortTxt;
+        String logLine = "🚨 [" + time + "] NOK 감지!\n→ " + shortTxt;
         prefs.edit().putString(KEY_LAST_LOG, logLine).apply();
 
         if (prefs.getBoolean(KEY_SHOW_TOAST, true)) {
