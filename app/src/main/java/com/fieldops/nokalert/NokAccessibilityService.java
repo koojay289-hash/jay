@@ -102,6 +102,14 @@ public class NokAccessibilityService extends AccessibilityService {
      * 화면 전체에서 가장 가까운 텍스트를 찾지 않도록 하여,
      * 인접한 NOK 문구 때문에 다른 버튼에서 진동하는 문제를 줄입니다.
      */
+    /**
+     * 클릭된 항목 자체와 상위 행 컨테이너를 확인합니다.
+     * NOK 라디오버튼뿐 아니라 NOK 행의 글자/빈 공간을 눌렀을 때도
+     * 같은 행의 텍스트를 찾아 판정하도록 합니다.
+     *
+     * 화면 전체를 검색하지 않고, 클릭된 노드의 상위 노드 중
+     * 행 높이로 볼 수 있는 영역만 검사합니다.
+     */
     private String extractExactRowText(AccessibilityNodeInfo source) {
         Rect srcRect = new Rect();
         source.getBoundsInScreen(srcRect);
@@ -109,67 +117,79 @@ public class NokAccessibilityService extends AccessibilityService {
         if (srcRect.isEmpty()) return null;
 
         float density = getResources().getDisplayMetrics().density;
-
-        String cls = source.getClassName() != null
-                ? source.getClassName().toString() : "";
-
-        boolean isRadioOrCheck = source.isCheckable()
-                || cls.toLowerCase(Locale.ROOT).contains("radio")
-                || cls.toLowerCase(Locale.ROOT).contains("check");
-
         int maxRowHeightPx = Math.round(110 * density);
+        int yTolerancePx = Math.round(24 * density);
 
-        // 1. 클릭한 요소 자체에 텍스트가 있으면 해당 텍스트만 검사
+        // 1. 클릭된 노드 자체에 텍스트가 있으면 우선 사용
         String selfText = getNodeText(source);
-
         if (!selfText.isEmpty()) {
             return selfText;
         }
 
-        // 2. 일반 버튼인데 텍스트가 없다면 NOK 판정하지 않음
-        if (!isRadioOrCheck) {
-            return null;
-        }
+        // 2. 클릭된 노드부터 상위 노드를 최대 8단계까지 확인
+        //    행 전체를 감싸는 컨테이너를 찾으면 그 안의 텍스트만 검색
+        AccessibilityNodeInfo current = AccessibilityNodeInfo.obtain(source);
 
-        // 3. 라디오/체크 버튼인 경우 부모 영역 안에서만 텍스트 검색
-        AccessibilityNodeInfo parent = source.getParent();
+        int ancestorDepth = 0;
 
-        if (parent == null) {
-            return null;
-        }
+        while (current != null && ancestorDepth < 8) {
+            AccessibilityNodeInfo next = null;
 
-        try {
-            // 버튼과 같은 행에 있는 텍스트만 인정하도록 범위를 축소
-            int yTolerancePx = Math.round(18 * density);
-
-            ClosestText best = new ClosestText();
-
-            findClosestRowText(
-                    parent,
-                    srcRect,
-                    yTolerancePx,
-                    maxRowHeightPx,
-                    0,
-                    best
-            );
-
-            return best.text;
-
-        } finally {
             try {
-                parent.recycle();
-            } catch (Exception ignored) {
+                Rect rowRect = new Rect();
+                current.getBoundsInScreen(rowRect);
+
+                // 행보다 큰 화면/목록 컨테이너는 검색하지 않음
+                if (rowRect.isEmpty() || rowRect.height() > maxRowHeightPx) {
+                    break;
+                }
+
+                // 클릭 위치와 행 영역이 세로 방향으로 겹치는지 확인
+                if (srcRect.centerY() < rowRect.top - yTolerancePx
+                        || srcRect.centerY() > rowRect.bottom + yTolerancePx) {
+                    break;
+                }
+
+                ClosestText best = new ClosestText();
+
+                findClosestRowText(
+                        current,
+                        srcRect,
+                        rowRect,
+                        yTolerancePx,
+                        maxRowHeightPx,
+                        0,
+                        best
+                );
+
+                if (best.text != null && !best.text.trim().isEmpty()) {
+                    return best.text;
+                }
+
+                next = current.getParent();
+
+            } finally {
+                try {
+                    current.recycle();
+                } catch (Exception ignored) {
+                }
             }
+
+            current = next;
+            ancestorDepth++;
         }
+
+        return null;
     }
 
     /**
-     * 전달받은 부모 노드의 하위 항목에서 버튼과 세로 위치가 가까운
-     * 짧은 텍스트를 찾습니다. 전체 화면 루트는 검색하지 않습니다.
+     * 지정된 행 컨테이너 내부에서 클릭 위치와 같은 높이에 있는
+     * 텍스트만 찾습니다. 다른 질문/다른 행의 NOK 문구는 제외합니다.
      */
     private void findClosestRowText(
             AccessibilityNodeInfo node,
             Rect srcRect,
+            Rect rowRect,
             int yTolPx,
             int maxRowHeightPx,
             int depth,
@@ -180,14 +200,31 @@ public class NokAccessibilityService extends AccessibilityService {
         String txt = getNodeText(node);
 
         if (!txt.isEmpty() && txt.length() <= 120) {
-            Rect r = new Rect();
-            node.getBoundsInScreen(r);
+            Rect textRect = new Rect();
+            node.getBoundsInScreen(textRect);
 
-            if (!r.isEmpty() && r.height() <= maxRowHeightPx) {
-                int dy = Math.abs(r.centerY() - srcRect.centerY());
+            if (!textRect.isEmpty()
+                    && textRect.height() <= maxRowHeightPx) {
 
-                // 라디오/체크 버튼과 같은 높이에 있는 텍스트만 인정
-                if (dy <= yTolPx && dy < best.minDy) {
+                int dy = Math.abs(
+                        textRect.centerY() - srcRect.centerY()
+                );
+
+                // 텍스트가 현재 행의 가로 범위 안에 있고,
+                // 클릭 위치와 같은 행 높이에 있을 때만 후보로 인정
+                boolean overlapsRowHorizontally =
+                        textRect.right >= rowRect.left
+                        && textRect.left <= rowRect.right;
+
+                boolean insideRowVertically =
+                        textRect.centerY() >= rowRect.top - yTolPx
+                        && textRect.centerY() <= rowRect.bottom + yTolPx;
+
+                if (overlapsRowHorizontally
+                        && insideRowVertically
+                        && dy <= yTolPx
+                        && dy < best.minDy) {
+
                     best.minDy = dy;
                     best.text = txt;
                 }
@@ -204,6 +241,7 @@ public class NokAccessibilityService extends AccessibilityService {
                     findClosestRowText(
                             child,
                             srcRect,
+                            rowRect,
                             yTolPx,
                             maxRowHeightPx,
                             depth + 1,
